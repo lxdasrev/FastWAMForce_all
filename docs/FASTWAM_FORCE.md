@@ -75,8 +75,27 @@ with `training.stage=joint max_steps=10000`. A weight bundle intentionally start
 a new joint optimizer/scheduler; a state directory is only for interruption
 recovery within the same stage. Warmup trains only the
 ForceExpert (including force-side bridge projections) and zeroes video/action
-loss weights. Joint training enables ActionExpert, ForceExpert, bridge gates,
-and proprio encoder; `training.finetune_video=false` freezes VideoExpert.
+loss weights. Joint training enables ActionExpert, ForceExpert and proprio
+encoder; `training.finetune_video=false` freezes VideoExpert. The default
+`model.force_bridge_mode=direct` has no expert-fusion gate parameters. Use
+`model.force_bridge_mode=gated` to retain the legacy seven-gate VA/VFA residual
+interpolation path.
+
+The bridge modes are selected identically for training and inference:
+
+```bash
+# Default: one direct [Video, Force, Action] shared attention.
+bash scripts/train_zero2.sh 1 task=opentouch_force_224_1e-4 \
+  model.force_bridge_mode=direct
+
+# Legacy gated implementation, unchanged.
+bash scripts/train_zero2.sh 1 task=opentouch_force_224_1e-4 \
+  model.force_bridge_mode=gated
+```
+
+Direct checkpoints contain no `bridge_gates.*` parameters. Weight-only loading
+may cross modes (gate keys are ignored or zero-initialized with a warning), but
+a full optimizer/state resume must use the same bridge mode.
 
 `model.init_mode=pretrained` loads Wan2.2 and interpolated ActionDiT while the
 force branch starts randomly. `model.init_mode=scratch` randomizes the three
@@ -126,11 +145,13 @@ elements are shown as `NA`. Control this with `evaluation.print_predictions`,
 and action-only baselines print action only; ablation tensors remain in NPZ
 files instead of being expanded into the console log.
 
-At each `log_every` step, `training.print_bridge_diagnostics=true` prints all
-seven H-Bridge raw/tanh gates, clipped gradients, residual RMS and
+In gated mode, each `log_every` step with
+`training.print_bridge_diagnostics=true` prints all seven H-Bridge raw/tanh
+gates, clipped gradients, residual RMS and
 `abs(tanh_gate) * residual_rms` effective RMS. Warmup reports frozen zero gates;
 joint training reports trainable gates. The same values remain available in
-W&B under `bridge/<force_layer>/...`.
+W&B under `bridge/<force_layer>/...`. Direct mode creates no bridge gates and
+therefore emits no gate diagnostics.
 
 Run a strict checkpoint-bound offline evaluation with one non-overlapping,
 high-dynamic-range window per validation sequence group:

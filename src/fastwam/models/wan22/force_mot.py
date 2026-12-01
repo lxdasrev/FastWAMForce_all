@@ -19,6 +19,7 @@ class ForceBridgeMoT(MoT):
         force_expert: ForceExpert,
         force_to_backbone: dict[int, int] | None = None,
         mot_checkpoint_mixed_attn: bool = False,
+        force_bridge_mode: str = "direct",
     ):
         super().__init__(mixtures, mot_checkpoint_mixed_attn=mot_checkpoint_mixed_attn)
         self.force_expert = force_expert
@@ -31,9 +32,18 @@ class ForceBridgeMoT(MoT):
             raise ValueError("backbone bridge layer is outside the Video/Action depth")
         self.force_to_backbone = mapping
         self.backbone_to_force = {backbone: force for force, backbone in mapping.items()}
-        self.bridge_gates = nn.ParameterDict(
-            {str(layer): nn.Parameter(torch.zeros(())) for layer in sorted(mapping)}
-        )
+        self.force_bridge_mode = str(force_bridge_mode).strip().lower()
+        if self.force_bridge_mode not in {"direct", "gated"}:
+            raise ValueError(
+                "force_bridge_mode must be 'direct' or 'gated', got "
+                f"{force_bridge_mode!r}"
+            )
+        if self.force_bridge_mode == "gated":
+            # Keep the legacy gated parameter names and initialization exactly
+            # unchanged. Direct models deliberately have no bridge_gates.
+            self.bridge_gates = nn.ParameterDict(
+                {str(layer): nn.Parameter(torch.zeros(())) for layer in sorted(mapping)}
+            )
         self._bridge_residual_rms: dict[str, torch.Tensor] = {}
         self.action_reads_future_force = True
         cfg = force_expert.config
@@ -202,6 +212,89 @@ class ForceBridgeMoT(MoT):
         force_state = self._finish_force_block(force_state, force_layer, force_flat)
         return video_tokens, action_tokens, force_state
 
+    def _forward_direct_bridge_layer(
+        self,
+        *,
+        layer_idx: int,
+        force_layer: int,
+        video_tokens: torch.Tensor,
+        action_tokens: torch.Tensor,
+        force_state: dict,
+        video_freqs: torch.Tensor,
+        action_freqs: torch.Tensor,
+        video_t_mod: torch.Tensor,
+        action_t_mod: torch.Tensor,
+        video_context: torch.Tensor,
+        video_context_mask: torch.Tensor,
+        action_context: torch.Tensor,
+        action_context_mask: torch.Tensor,
+        base_attention_mask: torch.Tensor,
+        first_frame_tokens: int,
+    ):
+        """Run one direct [Video, Force, Action] shared-attention bridge."""
+        video_block = self.mixtures["video"].blocks[layer_idx]
+        action_block = self.mixtures["action"].blocks[layer_idx]
+        force_block = self.force_expert.blocks[force_layer]
+        force_state = self._run_force_local(force_state, force_layer)
+
+        v_io = self._build_expert_attention_io(
+            self.mixtures["video"], video_block, video_tokens, video_freqs, video_t_mod
+        )
+        a_io = self._build_expert_attention_io(
+            self.mixtures["action"], action_block, action_tokens, action_freqs, action_t_mod
+        )
+        qv, kv, vv, rv, gmv, smv, scv, gfv, _ = v_io
+        qa, ka, va, ra, gma, sma, sca, gfa, _ = a_io
+        qf, kf, vf, rf, gmf = force_block.bridge_qkv(
+            force_state["tokens"], force_state["modulation"]
+        )
+
+        sv, sf, sa = video_tokens.shape[1], rf.shape[1], action_tokens.shape[1]
+        force_mask, action_mask = self._force_masks(
+            force_state["valid_flat"],
+            int(force_state["observed_frames"]),
+            sv,
+            first_frame_tokens,
+            sa,
+        )
+        if base_attention_mask.ndim != 2 or tuple(base_attention_mask.shape) != (sv + sa, sv + sa):
+            raise ValueError(
+                "base_attention_mask must be [Sv+Sa,Sv+Sa], got "
+                f"{tuple(base_attention_mask.shape)} for Sv={sv}, Sa={sa}"
+            )
+        video_mask = torch.zeros(
+            force_mask.shape[0],
+            sv,
+            sv + sf + sa,
+            dtype=torch.bool,
+            device=force_mask.device,
+        )
+        video_mask[:, :, :sv] = base_attention_mask[:sv, :sv].to(
+            device=force_mask.device, dtype=torch.bool
+        )
+        shared = self._common_attention(
+            torch.cat([qv, qf, qa], dim=1),
+            torch.cat([kv, kf, ka], dim=1),
+            torch.cat([vv, vf, va], dim=1),
+            self.num_heads,
+            torch.cat([video_mask, force_mask, action_mask], dim=1),
+        )
+        shared_video = shared[:, :sv]
+        shared_force = shared[:, sv : sv + sf]
+        shared_action = shared[:, sv + sf :]
+
+        video_tokens = self._apply_expert_post_block_tensor(
+            video_block, rv, shared_video, gmv, smv, scv, gfv, video_context, video_context_mask
+        )
+        action_tokens = self._apply_expert_post_block_tensor(
+            action_block, ra, shared_action, gma, sma, sca, gfa, action_context, action_context_mask
+        )
+        force_flat = force_block.bridge_residual(
+            rf, shared_force, gmf, force_state["valid_flat"]
+        )
+        force_state = self._finish_force_block(force_state, force_layer, force_flat)
+        return video_tokens, action_tokens, force_state
+
     def forward_joint_force_core(
         self,
         *,
@@ -241,7 +334,12 @@ class ForceBridgeMoT(MoT):
                     attention_mask,
                 )
             else:
-                xv, xa, force_state = self._forward_bridge_layer(
+                bridge = (
+                    self._forward_direct_bridge_layer
+                    if self.force_bridge_mode == "direct"
+                    else self._forward_bridge_layer
+                )
+                xv, xa, force_state = bridge(
                     layer_idx=layer_idx,
                     force_layer=force_layer,
                     video_tokens=xv,
@@ -337,13 +435,6 @@ class ForceBridgeMoT(MoT):
             qf, kf, vf, rf, gmf = force_block.bridge_qkv(
                 force_state["tokens"], force_state["modulation"]
             )
-            base_action = flash_attention(
-                q=qa,
-                k=torch.cat([video_cache_k[layer_idx], ka], dim=1),
-                v=torch.cat([video_cache_v[layer_idx], va], dim=1),
-                num_heads=self.num_heads,
-                ctx_mask=action_attention_mask.to(qa.device),
-            )
             sf, sa = rf.shape[1], xa.shape[1]
             force_mask, action_mask = self._force_masks(
                 force_state["valid_flat"],
@@ -351,6 +442,43 @@ class ForceBridgeMoT(MoT):
                 video_seq_len,
                 video_seq_len,
                 sa,
+            )
+            if self.force_bridge_mode == "direct":
+                shared = self._common_attention(
+                    torch.cat([qf, qa], dim=1),
+                    torch.cat([video_cache_k[layer_idx], kf, ka], dim=1),
+                    torch.cat([video_cache_v[layer_idx], vf, va], dim=1),
+                    self.num_heads,
+                    torch.cat([force_mask, action_mask], dim=1),
+                )
+                shared_force, shared_action = shared[:, :sf], shared[:, sf:]
+                xa = self._apply_expert_post_block_tensor(
+                    action_block,
+                    ra,
+                    shared_action,
+                    gma,
+                    sma,
+                    sca,
+                    gfa,
+                    action_context,
+                    action_context_mask,
+                )
+                force_flat = force_block.bridge_residual(
+                    rf, shared_force, gmf, force_state["valid_flat"]
+                )
+                force_state = self._finish_force_block(force_state, force_layer, force_flat)
+                if force_layer == 7:
+                    force_state = self.force_expert.run_unbridged_block(force_state, 8)
+                    force_state = self.force_expert.run_unbridged_block(force_state, 9)
+                    tail_done = True
+                continue
+
+            base_action = flash_attention(
+                q=qa,
+                k=torch.cat([video_cache_k[layer_idx], ka], dim=1),
+                v=torch.cat([video_cache_v[layer_idx], va], dim=1),
+                num_heads=self.num_heads,
+                ctx_mask=action_attention_mask.to(qa.device),
             )
             tri = self._common_attention(
                 torch.cat([qf, qa], dim=1),
@@ -390,6 +518,8 @@ class ForceBridgeMoT(MoT):
         return xa, force_state
 
     def bridge_diagnostics(self):
+        if self.force_bridge_mode != "gated":
+            return {}
         return {
             int(layer): {
                 "raw": param.detach(),

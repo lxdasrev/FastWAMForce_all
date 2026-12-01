@@ -56,6 +56,9 @@ class FastWAM(torch.nn.Module):
         self.action_expert = action_expert
         self.mot = mot
         self.force_enabled = isinstance(mot, ForceBridgeMoT)
+        self.force_bridge_mode = (
+            str(mot.force_bridge_mode) if self.force_enabled else None
+        )
         # Keep trainer compatibility: optimizer and freeze logic use `model.dit`.
         self.dit = self.mot
 
@@ -146,6 +149,7 @@ class FastWAM(torch.nn.Module):
         loss_lambda_action: float = 1.0,
         loss_lambda_force: float = 1.0,
         compile_training_denoise: bool = False,
+        force_bridge_mode: str = "direct",
     ):
         if video_dit_config is None:
             raise ValueError("`video_dit_config` is required for FastWAM.from_wan22_pretrained().")
@@ -190,7 +194,13 @@ class FastWAM(torch.nn.Module):
                 mixtures=mixtures,
                 force_expert=force_expert,
                 force_to_backbone=force_to_backbone,
+                force_bridge_mode=force_bridge_mode,
                 mot_checkpoint_mixed_attn=mot_checkpoint_mixed_attn,
+            )
+            logger.info(
+                "force_bridge_mode=%s bridge_gates=%s",
+                mot.force_bridge_mode,
+                "present" if mot.force_bridge_mode == "gated" else "absent",
             )
         else:
             mot = MoT(
@@ -1670,6 +1680,7 @@ class FastWAM(torch.nn.Module):
             "step": step,
             "torch_dtype": str(self.torch_dtype),
             "contract_hashes": contract_hashes,
+            "force_bridge_mode": self.force_bridge_mode,
         }
         if self.proprio_encoder is not None:
             payload["proprio_encoder"] = self.proprio_encoder.state_dict()
@@ -1684,6 +1695,26 @@ class FastWAM(torch.nn.Module):
         if not checkpoint_path.exists():
             raise FileNotFoundError(f"checkpoint not found: {checkpoint_path}")
         payload = torch.load(checkpoint_path, map_location="cpu")
+        checkpoint_bridge_mode = payload.get("force_bridge_mode")
+        if self.force_enabled:
+            if checkpoint_bridge_mode is None:
+                checkpoint_bridge_mode = "gated"
+                logger.warning(
+                    "Checkpoint has no `force_bridge_mode`; treating it as a legacy gated checkpoint."
+                )
+            checkpoint_bridge_mode = str(checkpoint_bridge_mode).strip().lower()
+            if checkpoint_bridge_mode not in {"direct", "gated"}:
+                raise ValueError(
+                    f"Checkpoint has invalid force_bridge_mode={checkpoint_bridge_mode!r}"
+                )
+            if checkpoint_bridge_mode != self.force_bridge_mode:
+                logger.warning(
+                    "Loading Force weights across bridge modes: checkpoint=%s current=%s. "
+                    "This is a weight-only initialization; bridge gate keys will be ignored "
+                    "or zero-initialized as appropriate.",
+                    checkpoint_bridge_mode,
+                    self.force_bridge_mode,
+                )
         expected_hashes = payload.get("contract_hashes")
         self.loaded_contract_hashes = expected_hashes
         if expected_hashes:
@@ -1720,7 +1751,37 @@ class FastWAM(torch.nn.Module):
                 "source with strict_contract=False, never as a strict resume."
             )
         if "mot" in payload:
-            self.mot.load_state_dict(payload["mot"], strict=False)
+            incompatible = self.mot.load_state_dict(payload["mot"], strict=False)
+            missing = set(incompatible.missing_keys)
+            unexpected = set(incompatible.unexpected_keys)
+            allowed_missing = set()
+            allowed_unexpected = set()
+            if self.force_enabled and self.force_bridge_mode == "gated" and checkpoint_bridge_mode == "direct":
+                allowed_missing = {
+                    f"bridge_gates.{layer}" for layer in self.mot.force_to_backbone
+                }
+            if self.force_enabled and self.force_bridge_mode == "direct" and checkpoint_bridge_mode == "gated":
+                allowed_unexpected = {
+                    f"bridge_gates.{layer}" for layer in self.mot.force_to_backbone
+                }
+            disallowed_missing = sorted(missing - allowed_missing)
+            disallowed_unexpected = sorted(unexpected - allowed_unexpected)
+            if self.force_enabled and (disallowed_missing or disallowed_unexpected):
+                raise RuntimeError(
+                    "Checkpoint model keys are incompatible beyond the permitted Force bridge-mode "
+                    f"transition: missing={disallowed_missing}, unexpected={disallowed_unexpected}"
+                )
+            if self.force_enabled and missing:
+                logger.warning(
+                    "Direct checkpoint has no gate parameters; keeping the current gated model's "
+                    "zero-initialized keys: %s",
+                    sorted(missing),
+                )
+            if self.force_enabled and unexpected:
+                logger.warning(
+                    "Ignoring gated checkpoint parameters because the current model is direct: %s",
+                    sorted(unexpected),
+                )
         elif "dit" in payload:
             logger.warning("Loading legacy `dit` checkpoint into video expert only.")
             self.video_expert.load_state_dict(payload["dit"], strict=False)

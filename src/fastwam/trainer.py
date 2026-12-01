@@ -381,7 +381,8 @@ class Wan22Trainer:
             if self.training_stage != "force_warmup":
                 model.action_expert.train()
                 model.action_expert.requires_grad_(True)
-                model.dit.bridge_gates.requires_grad_(True)
+                if getattr(model.dit, "force_bridge_mode", None) == "gated":
+                    model.dit.bridge_gates.requires_grad_(True)
                 if self.finetune_video:
                     model.video_expert.train()
                     model.video_expert.requires_grad_(True)
@@ -592,11 +593,14 @@ class Wan22Trainer:
             return
         observed = sample.get("force_observed_frames")
         history_frames = None if observed is None else int(observed) - 1
+        eval_model = self.accelerator.unwrap_model(self.model)
+        force_bridge_mode = getattr(eval_model.dit, "force_bridge_mode", None)
         lines = [
             "[opentouch-prediction] "
             f"global_step={self.global_step} sample={sample_number + 1} "
             f"sequence_id={sample['sequence_id']} current_frame={int(sample['current_frame'])} "
             f"split_group={sample['split_group']} stage={self.training_stage} "
+            f"force_bridge_mode={force_bridge_mode} "
             f"history_frames={history_frames} observed_force_frames={observed} "
             f"selection={self.print_prediction_selection} "
             f"future_force_activity_score={activity_score:.4f} "
@@ -1120,6 +1124,9 @@ class Wan22Trainer:
                     payload[name] = np.asarray(values, dtype=str)
                 else:
                     payload[name] = np.asarray(values)
+            payload["force_bridge_mode"] = np.asarray(
+                str(getattr(model.dit, "force_bridge_mode", "none"))
+            )
             payload.update({name: np.asarray(values, dtype=np.float64) for name, values in sample_mse.items()})
             np.savez_compressed(output_path, **payload)
             metadata = {
@@ -1128,6 +1135,7 @@ class Wan22Trainer:
                 "training_stage": self.training_stage,
                 "finetune_video": self.finetune_video,
                 "force_enabled": force_enabled,
+                "force_bridge_mode": getattr(model.dit, "force_bridge_mode", None),
                 "force_history_frames": int(getattr(self.val_dataset, "force_history_frames", 0)),
                 "force_semantics": str(getattr(self.val_dataset, "force_semantics", "unknown")),
                 "init_mode": str(self.cfg.get("model", {}).get("init_mode", "unknown")),
@@ -1186,6 +1194,7 @@ class Wan22Trainer:
                     "training_stage": self.training_stage,
                     "finetune_video": self.finetune_video,
                     "force_enabled": bool(getattr(model, "force_enabled", False)),
+                    "force_bridge_mode": getattr(model.dit, "force_bridge_mode", None),
                     "force_history_frames": int(self.val_dataset.force_history_frames),
                     "force_semantics": str(getattr(self.val_dataset, "force_semantics", "unknown")),
                     "init_mode": str(self.cfg.get("model", {}).get("init_mode", "unknown")),
@@ -1307,6 +1316,7 @@ class Wan22Trainer:
                 action_pred=pred_action_force.numpy(), action_gt=gt_action_force.numpy(),
                 force_pred=pred_future_force.numpy(), force_gt=gt_future_force.numpy(),
                 force_valid=force_valid.numpy(),
+                force_bridge_mode=np.asarray(str(getattr(model.dit, "force_bridge_mode", "none"))),
             )
 
         # 2. inference and video saving
@@ -1541,6 +1551,11 @@ class Wan22Trainer:
             "global_step": int(self.global_step),
             "epoch": int(self.epoch),
             "batch_in_epoch": int(self.batch_in_epoch),
+            "force_bridge_mode": getattr(
+                self.accelerator.unwrap_model(self.model).dit,
+                "force_bridge_mode",
+                None,
+            ),
         }
         with open(state_file, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=True, indent=2)
@@ -1566,11 +1581,29 @@ class Wan22Trainer:
 
     def load_training_state(self, state_dir: str):
         self._validate_resume_contract(Path(state_dir))
-        self.accelerator.load_state(input_dir=state_dir)
         state_file = Path(state_dir) / "trainer_state.json"
+        payload = None
         if state_file.exists():
             with open(state_file, "r", encoding="utf-8") as f:
                 payload = json.load(f)
+        model = self.accelerator.unwrap_model(self.model)
+        current_mode = getattr(model.dit, "force_bridge_mode", None)
+        if bool(getattr(model, "force_enabled", False)):
+            saved_mode = None if payload is None else payload.get("force_bridge_mode")
+            if saved_mode is None:
+                saved_mode = "gated"
+                logger.warning(
+                    "Full training state has no force_bridge_mode; treating it as legacy gated."
+                )
+            saved_mode = str(saved_mode).strip().lower()
+            if saved_mode != current_mode:
+                raise ValueError(
+                    "Cannot restore a full training state across Force bridge modes: "
+                    f"checkpoint={saved_mode}, current={current_mode}. Use the weights checkpoint "
+                    "for an explicit weight-only mode transition."
+                )
+        self.accelerator.load_state(input_dir=state_dir)
+        if payload is not None:
             self.global_step = int(payload["global_step"])
 
             if "epoch" in payload and "batch_in_epoch" in payload:

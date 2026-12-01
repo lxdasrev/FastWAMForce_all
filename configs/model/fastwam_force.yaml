@@ -72,6 +72,10 @@ force_to_backbone:
   6: 20
   7: 22
 
+# direct: one shared [Video, Force, Action] attention without bridge gates.
+# gated: legacy VA/VFA residual interpolation with seven learnable gates.
+force_bridge_mode: direct
+
 video_scheduler:
   train_shift: 5.0
   infer_shift: 5.0

@@ -95,6 +95,7 @@ def create_fastwam(
     model_dtype: torch.dtype = torch.bfloat16,
     device: str = "cuda",
     init_mode: str = "pretrained",
+    force_bridge_mode: str = "direct",
 ):
     from .models.wan22.fastwam import FastWAM
 
@@ -176,6 +177,7 @@ def create_fastwam(
         action_dit_config=action_dit_config,
         force_dit_config=force_dit_config,
         force_to_backbone=force_to_backbone,
+        force_bridge_mode=str(force_bridge_mode),
         action_dit_pretrained_path=action_dit_pretrained_path,
         skip_dit_load_from_pretrain=skip_trainable_dit_pretrain,
         mot_checkpoint_mixed_attn=bool(mot_checkpoint_mixed_attn),
