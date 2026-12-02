@@ -1,4 +1,4 @@
-"""Offline OpenTouch action/force evaluation and paired group bootstrap."""
+"""Offline OpenTouch action/force evaluation with optional tactile bootstrap."""
 
 from __future__ import annotations
 
@@ -19,11 +19,44 @@ from fastwam.utils.config_resolvers import register_default_resolvers
 register_default_resolvers()
 
 
+def _bootstrap_summary(cfg: DictConfig, eval_dir: Path) -> dict:
+    """Return a real bootstrap summary or an explicit disabled marker."""
+    evaluation_cfg = cfg.get("evaluation", {})
+    if not bool(evaluation_cfg.get("run_bootstrap", True)):
+        return {
+            "enabled": False,
+            "reason": "evaluation.run_bootstrap=false",
+        }
+
+    samples = int(evaluation_cfg.get("bootstrap_samples", 10000))
+    if samples <= 0:
+        raise ValueError(
+            "evaluation.bootstrap_samples must be > 0 when evaluation.run_bootstrap=true"
+        )
+    summary = summarize_bootstrap_outputs(
+        eval_dir,
+        samples=samples,
+        seed=int(cfg.seed),
+        activity_top_fraction=float(
+            evaluation_cfg.get("print_prediction_activity_top_fraction", 0.5)
+        ),
+    )
+    return {"enabled": True, **summary}
+
+
 @hydra.main(config_path="../configs", config_name="train", version_base="1.3")
 def main(cfg: DictConfig):
     checkpoint = cfg.get("evaluation", {}).get("checkpoint")
     if not checkpoint:
         raise ValueError("evaluation.checkpoint must point to a weight bundle or model.pt")
+    evaluation_cfg = cfg.get("evaluation", {})
+    if (
+        bool(evaluation_cfg.get("run_bootstrap", True))
+        and int(evaluation_cfg.get("bootstrap_samples", 10000)) <= 0
+    ):
+        raise ValueError(
+            "evaluation.bootstrap_samples must be > 0 when evaluation.run_bootstrap=true"
+        )
     precision = _normalize_mixed_precision(cfg.mixed_precision)
     accelerator = Accelerator(mixed_precision=precision)
     device = _resolve_train_device()
@@ -64,14 +97,7 @@ def main(cfg: DictConfig):
     if accelerator.is_main_process:
         output_dir.mkdir(parents=True, exist_ok=True)
         (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-        summary = summarize_bootstrap_outputs(
-            output_dir / "eval",
-            samples=int(cfg.evaluation.get("bootstrap_samples", 10000)),
-            seed=int(cfg.seed),
-            activity_top_fraction=float(
-                cfg.evaluation.get("print_prediction_activity_top_fraction", 0.5)
-            ),
-        )
+        summary = _bootstrap_summary(cfg, output_dir / "eval")
         (output_dir / "bootstrap_summary.json").write_text(
             json.dumps(summary, indent=2), encoding="utf-8"
         )

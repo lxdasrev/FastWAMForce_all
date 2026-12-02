@@ -171,3 +171,10 @@ paired sequence-group bootstrap summary for both all generated examples and
 the configured high-activity subset. The primary success rule requires the
 correct-force action MSE to improve by at least 2% over both zero and shuffled
 force, with a positive 95% confidence-interval lower bound.
+
+Set `evaluation.run_bootstrap=false` to retain the correct-input generation,
+metrics, prediction/target preview and NPZ output while skipping zero,
+batch-shuffle, history-shuffle and future-force-to-action ablations together
+with the paired bootstrap. In this mode `bootstrap_samples` is ignored and
+`bootstrap_summary.json` records an explicit disabled status. The default is
+`true`, preserving the full legacy evaluation behavior.

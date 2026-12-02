@@ -120,7 +120,14 @@ class _FakeDataset:
         }
 
 
-def _cfg(stage, *, print_predictions=True, print_steps=32, selection="activity_random"):
+def _cfg(
+    stage,
+    *,
+    print_predictions=True,
+    print_steps=32,
+    selection="activity_random",
+    run_bootstrap=True,
+):
     return OmegaConf.create({
         "seed": 42,
         "eval_num_inference_steps": 2,
@@ -129,6 +136,7 @@ def _cfg(stage, *, print_predictions=True, print_steps=32, selection="activity_r
         "evaluation": {
             "offline_loss_samples": 1,
             "offline_generation_samples": 1,
+            "run_bootstrap": run_bootstrap,
             "print_predictions": print_predictions,
             "print_prediction_samples": 1,
             "print_prediction_steps": print_steps,
@@ -230,6 +238,34 @@ def test_force_joint_h0_and_h16_use_action_force_path(tmp_path):
         assert "FORCE relative_pressure_3072_minus_adc" in log
         assert f"history_frames={history}" in log
         assert f"observed_force_frames={history + 1}" in log
+
+
+def test_offline_bootstrap_switch_skips_ablations_but_keeps_correct_generation(tmp_path):
+    model = _FakeModel(force_enabled=True)
+    runner = Wan22Trainer.evaluation_only(
+        model,
+        _FakeDataset(tmp_path / "normalization.npz", history=16),
+        cfg=_cfg("joint", run_bootstrap=False),
+        accelerator=_FakeAccelerator(),
+        output_dir=str(tmp_path),
+    )
+
+    metrics = runner.evaluate()
+
+    assert runner.run_bootstrap is False
+    assert runner.joint_eval_every == 1
+    assert runner.tactile_ablation_every == 0
+    assert model.force_calls == 1
+    assert metrics["generation_action_mse_normalized"] == 0.0
+    assert metrics["generation_force_mse_normalized"] == 0.0
+    assert not any(name.startswith("ablation_") for name in metrics)
+
+    with np.load(next((tmp_path / "eval").glob("opentouch_generation_*.npz"))) as payload:
+        assert "correct_action_mse" in payload.files
+        assert "zero_action_mse" not in payload.files
+        assert "batch_shuffle_action_mse" not in payload.files
+        assert "time_shuffle_action_mse" not in payload.files
+        assert "disable_future_force_to_action_action_mse" not in payload.files
 
 
 def test_prediction_log_masks_invalid_values_and_limits_steps(tmp_path):

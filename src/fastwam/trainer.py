@@ -49,8 +49,12 @@ class Wan22Trainer:
         instance.training_stage = str(training_cfg.get("stage", "joint")).strip().lower()
         instance.finetune_video = bool(training_cfg.get("finetune_video", True))
         instance.print_bridge_diagnostics = False
+        instance.run_bootstrap = bool(evaluation_cfg.get("run_bootstrap", True))
         instance.joint_eval_every = 1
-        instance.tactile_ablation_every = 1
+        # Offline bootstrap consumes the paired tactile-ablation predictions.
+        # Disabling it skips those extra inference passes while retaining the
+        # normal correct-input generation path through joint_eval_every.
+        instance.tactile_ablation_every = 1 if instance.run_bootstrap else 0
         configured_loss = int(evaluation_cfg.get("offline_loss_samples", 0))
         instance.eval_loss_samples = configured_loss or len(val_dataset)
         configured_generation = int(evaluation_cfg.get("offline_generation_samples", 0))
@@ -101,6 +105,9 @@ class Wan22Trainer:
         self.joint_eval_every = int(training_cfg.get("joint_eval_every", 2000))
         self.tactile_ablation_every = int(training_cfg.get("tactile_ablation_every", 2000))
         evaluation_cfg = cfg.get("evaluation", {})
+        # Recorded in evaluation metadata. Training-time ablation scheduling
+        # remains controlled exclusively by training.tactile_ablation_every.
+        self.run_bootstrap = bool(evaluation_cfg.get("run_bootstrap", True))
         self.eval_loss_samples = int(evaluation_cfg.get("loss_samples", 64))
         self.eval_generation_samples = int(evaluation_cfg.get("generation_samples", 16))
         self._configure_prediction_logging(evaluation_cfg)
@@ -1135,6 +1142,7 @@ class Wan22Trainer:
                 "training_stage": self.training_stage,
                 "finetune_video": self.finetune_video,
                 "force_enabled": force_enabled,
+                "run_bootstrap": self.run_bootstrap,
                 "force_bridge_mode": getattr(model.dit, "force_bridge_mode", None),
                 "force_history_frames": int(getattr(self.val_dataset, "force_history_frames", 0)),
                 "force_semantics": str(getattr(self.val_dataset, "force_semantics", "unknown")),
@@ -1194,6 +1202,7 @@ class Wan22Trainer:
                     "training_stage": self.training_stage,
                     "finetune_video": self.finetune_video,
                     "force_enabled": bool(getattr(model, "force_enabled", False)),
+                    "run_bootstrap": self.run_bootstrap,
                     "force_bridge_mode": getattr(model.dit, "force_bridge_mode", None),
                     "force_history_frames": int(self.val_dataset.force_history_frames),
                     "force_semantics": str(getattr(self.val_dataset, "force_semantics", "unknown")),
