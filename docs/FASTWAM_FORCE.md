@@ -179,3 +179,20 @@ with the paired bootstrap. In this mode `bootstrap_samples` is ignored and
 `bootstrap_summary.json` records an explicit disabled status. This is the
 default behavior; set `evaluation.run_bootstrap=true` explicitly to run the
 full tactile ablations and paired bootstrap.
+
+Analyze one completed offline evaluation without loading the model or using a
+GPU:
+
+```bash
+python scripts/analyze_opentouch_evaluation.py \
+  --eval-dir /path/to/offline_eval \
+  --mode gated
+```
+
+The mode can be `auto`, `gated`, `direct`, `noforce`, or `warmup`. The script
+merges rank-local NPZ files, applies Action/Force validity masks, and writes
+PNG plots plus summary, per-horizon, and per-sample CSV files under
+`<eval-dir>/analysis`. Its optional `--statistics-bootstrap-samples` estimates
+single-model error confidence intervals and is independent of
+`evaluation.run_bootstrap`; consequently evaluations produced with tactile
+ablations disabled remain fully analyzable.
