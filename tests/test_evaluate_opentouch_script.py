@@ -32,6 +32,15 @@ def test_disabled_bootstrap_does_not_read_outputs_or_validate_sample_count(tmp_p
     }
 
 
+def test_bootstrap_defaults_to_disabled_when_switch_is_omitted(tmp_path):
+    cfg = OmegaConf.create({"seed": 42, "evaluation": {"bootstrap_samples": 10000}})
+    with patch("scripts.evaluate_opentouch.summarize_bootstrap_outputs") as summarize:
+        result = _bootstrap_summary(cfg, Path(tmp_path) / "missing_eval_dir")
+
+    summarize.assert_not_called()
+    assert result["enabled"] is False
+
+
 def test_enabled_bootstrap_requires_positive_samples(tmp_path):
     with pytest.raises(ValueError, match="bootstrap_samples must be > 0"):
         _bootstrap_summary(_cfg(run_bootstrap=True, samples=0), Path(tmp_path))

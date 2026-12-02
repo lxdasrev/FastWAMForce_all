@@ -176,5 +176,6 @@ Set `evaluation.run_bootstrap=false` to retain the correct-input generation,
 metrics, prediction/target preview and NPZ output while skipping zero,
 batch-shuffle, history-shuffle and future-force-to-action ablations together
 with the paired bootstrap. In this mode `bootstrap_samples` is ignored and
-`bootstrap_summary.json` records an explicit disabled status. The default is
-`true`, preserving the full legacy evaluation behavior.
+`bootstrap_summary.json` records an explicit disabled status. This is the
+default behavior; set `evaluation.run_bootstrap=true` explicitly to run the
+full tactile ablations and paired bootstrap.

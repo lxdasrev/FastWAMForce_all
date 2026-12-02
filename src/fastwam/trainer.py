@@ -49,7 +49,7 @@ class Wan22Trainer:
         instance.training_stage = str(training_cfg.get("stage", "joint")).strip().lower()
         instance.finetune_video = bool(training_cfg.get("finetune_video", True))
         instance.print_bridge_diagnostics = False
-        instance.run_bootstrap = bool(evaluation_cfg.get("run_bootstrap", True))
+        instance.run_bootstrap = bool(evaluation_cfg.get("run_bootstrap", False))
         instance.joint_eval_every = 1
         # Offline bootstrap consumes the paired tactile-ablation predictions.
         # Disabling it skips those extra inference passes while retaining the
@@ -107,7 +107,7 @@ class Wan22Trainer:
         evaluation_cfg = cfg.get("evaluation", {})
         # Recorded in evaluation metadata. Training-time ablation scheduling
         # remains controlled exclusively by training.tactile_ablation_every.
-        self.run_bootstrap = bool(evaluation_cfg.get("run_bootstrap", True))
+        self.run_bootstrap = bool(evaluation_cfg.get("run_bootstrap", False))
         self.eval_loss_samples = int(evaluation_cfg.get("loss_samples", 64))
         self.eval_generation_samples = int(evaluation_cfg.get("generation_samples", 16))
         self._configure_prediction_logging(evaluation_cfg)

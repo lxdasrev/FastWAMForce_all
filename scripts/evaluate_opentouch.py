@@ -22,7 +22,7 @@ register_default_resolvers()
 def _bootstrap_summary(cfg: DictConfig, eval_dir: Path) -> dict:
     """Return a real bootstrap summary or an explicit disabled marker."""
     evaluation_cfg = cfg.get("evaluation", {})
-    if not bool(evaluation_cfg.get("run_bootstrap", True)):
+    if not bool(evaluation_cfg.get("run_bootstrap", False)):
         return {
             "enabled": False,
             "reason": "evaluation.run_bootstrap=false",
@@ -51,7 +51,7 @@ def main(cfg: DictConfig):
         raise ValueError("evaluation.checkpoint must point to a weight bundle or model.pt")
     evaluation_cfg = cfg.get("evaluation", {})
     if (
-        bool(evaluation_cfg.get("run_bootstrap", True))
+        bool(evaluation_cfg.get("run_bootstrap", False))
         and int(evaluation_cfg.get("bootstrap_samples", 10000)) <= 0
     ):
         raise ValueError(

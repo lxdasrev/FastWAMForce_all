@@ -40,7 +40,7 @@ evaluation:
   output_dir: null
   offline_loss_samples: 0
   offline_generation_samples: 0
-  run_bootstrap: true
+  run_bootstrap: false
   bootstrap_samples: 10000
 
 model:
