@@ -196,3 +196,23 @@ PNG plots plus summary, per-horizon, and per-sample CSV files under
 single-model error confidence intervals and is independent of
 `evaluation.run_bootstrap`; consequently evaluations produced with tactile
 ablations disabled remain fully analyzable.
+
+Add an exact, deterministic single-sample report by passing the same sample
+identity to each Gated, Direct, or no-Force analysis command:
+
+```bash
+python scripts/analyze_opentouch_evaluation.py \
+  --eval-dir /path/to/offline_eval \
+  --mode gated \
+  --single-sample-sequence-id hardware_homed_xxx \
+  --single-sample-current-frame 128 \
+  --single-sample-split-group group_xxx
+```
+
+The identity is matched after rank-local outputs are merged; array position is
+never used. `available_samples.csv` lists selectable identities. The selected
+sample report is written beneath `analysis/single_sample/` and contains
+canonical and normalized Action statistics, per-dimension 32-step errors, and,
+when available, separate thumb/index Force statistics and plots. Missing or
+ambiguous identities fail explicitly rather than falling back to another
+sample.

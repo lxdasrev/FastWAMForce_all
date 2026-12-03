@@ -10,6 +10,7 @@ from scripts.analyze_opentouch_evaluation import (
     load_generation_outputs,
     resolve_mode,
     run_analysis,
+    select_single_sample_index,
 )
 
 
@@ -76,12 +77,23 @@ def _write_run(tmp_path: Path, *, force=True, bridge="gated", ranks=2):
     return eval_dir
 
 
-def _args(eval_dir: Path, *, mode: str):
+def _args(
+    eval_dir: Path,
+    *,
+    mode: str,
+    sequence_id: str | None = None,
+    current_frame: int | None = None,
+    split_group: str | None = None,
+    output_dir: Path | None = None,
+):
     return Namespace(
         eval_dir=str(eval_dir),
-        output_dir=str(eval_dir / "analysis"),
+        output_dir=str(output_dir or (eval_dir / "analysis")),
         mode=mode,
         statistics_bootstrap_samples=0,
+        single_sample_sequence_id=sequence_id,
+        single_sample_current_frame=current_frame,
+        single_sample_split_group=split_group,
         seed=42,
         image_width=1000,
     )
@@ -195,3 +207,120 @@ def test_invalid_and_masked_force_values_do_not_enter_statistics(tmp_path_factor
 
     report = run_analysis(_args(eval_dir, mode="gated"))
     assert np.isclose(_metric(report, "force", "relative_pressure", "thumb", "mae"), 10.0)
+
+
+def test_exact_single_sample_identity_is_shared_across_modes(tmp_path_factory):
+    root = tmp_path_factory.mktemp("s")
+    target = {
+        "sequence_id": "sequence-1",
+        "current_frame": 1,
+        "split_group": "group-sequence-1",
+    }
+    runs = {
+        "gated": _write_run(root / "g", force=True, bridge="gated"),
+        "direct": _write_run(root / "d", force=True, bridge="direct"),
+        "noforce": _write_run(root / "n", force=False, bridge="none"),
+    }
+    reports = {
+        mode: run_analysis(_args(
+            eval_dir, mode=mode, output_dir=eval_dir.parent / "o", **target
+        ))
+        for mode, eval_dir in runs.items()
+    }
+
+    hashes = {report["single_sample"]["sample_key_hash"] for report in reports.values()}
+    assert len(hashes) == 1
+    for report in reports.values():
+        selected = report["single_sample"]
+        assert selected["sequence_id"] == target["sequence_id"]
+        assert selected["current_frame"] == target["current_frame"]
+        assert selected["split_group"] == target["split_group"]
+        output_dir = Path(selected["output_dir"])
+        assert (output_dir / "selected_sample.json").exists()
+        assert (output_dir / "single_sample_summary.csv").exists()
+        assert (output_dir / "single_sample_steps.csv").exists()
+        assert (output_dir / "single_sample_summary.json").exists()
+    assert (Path(reports["gated"]["single_sample"]["output_dir"]) / "force_finger_metrics.png").exists()
+    assert (Path(reports["direct"]["single_sample"]["output_dir"]) / "force_finger_metrics.png").exists()
+    assert not (Path(reports["noforce"]["single_sample"]["output_dir"]) / "force_finger_metrics.png").exists()
+
+
+def test_single_sample_summary_and_steps_use_exact_action_and_force_values(tmp_path_factory):
+    root = tmp_path_factory.mktemp("v")
+    eval_dir = _write_run(root, force=True, bridge="gated", ranks=1)
+    report = run_analysis(_args(
+        eval_dir,
+        mode="gated",
+        output_dir=root / "o",
+        sequence_id="sequence-0",
+        current_frame=0,
+        split_group="group-sequence-0",
+    ))
+    selected = report["single_sample"]
+    assert np.isclose(
+        _metric({"summary_metrics": selected["summary_metrics"]}, "action", "canonical", "translation", "mae"),
+        2.0,
+    )
+    assert np.isclose(
+        _metric({"summary_metrics": selected["summary_metrics"]}, "force", "relative_pressure", "thumb", "rmse"),
+        10.0,
+    )
+    summary_metrics = selected["summary_metrics"]
+    assert any(
+        row["domain"] == "action" and row["component"] == "dx"
+        and row["metric"] == "mse" and np.isclose(row["value"], 1.0)
+        for row in summary_metrics
+    )
+    steps_path = Path(selected["output_dir"]) / "single_sample_steps.csv"
+    text = steps_path.read_text(encoding="utf-8")
+    assert "absolute_error" in text
+    assert "gripper_target" in text
+    assert "thumb" in text
+    assert (root / "o" / "available_samples.csv").exists()
+
+
+def test_single_sample_selector_rejects_missing_ambiguous_and_partial_identity(tmp_path_factory):
+    root = tmp_path_factory.mktemp("x")
+    eval_dir = _write_run(root, force=True, ranks=1)
+    with pytest.raises(ValueError, match="single sample not found"):
+        run_analysis(_args(
+            eval_dir, mode="gated", sequence_id="missing", current_frame=0,
+        ))
+    incomplete = _args(eval_dir, mode="gated", sequence_id="sequence-0")
+    with pytest.raises(ValueError, match="must be provided together"):
+        run_analysis(incomplete)
+
+    first = _sample_arrays(sequence="same", frame=3, force=True)
+    second = _sample_arrays(sequence="same", frame=3, force=True)
+    second["split_group"] = np.asarray(["different-group"])
+    merged = {
+        name: np.concatenate((first[name], second[name]), axis=0)
+        for name in first if np.asarray(first[name]).ndim > 0
+    }
+    with pytest.raises(ValueError, match="ambiguous"):
+        select_single_sample_index(merged, sequence_id="same", current_frame=3)
+
+
+def test_warmup_single_sample_outputs_force_only(tmp_path_factory):
+    root = tmp_path_factory.mktemp("w")
+    eval_dir = _write_run(root, force=True, bridge="direct", ranks=1)
+    metadata_path = next((eval_dir / "eval").glob("*.json"))
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["training_stage"] = "force_warmup"
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    report = run_analysis(_args(
+        eval_dir,
+        mode="auto",
+        output_dir=root / "o",
+        sequence_id="sequence-0",
+        current_frame=0,
+        split_group="group-sequence-0",
+    ))
+
+    assert report["mode"] == "warmup"
+    selected_dir = Path(report["single_sample"]["output_dir"])
+    assert (selected_dir / "force_finger_metrics.png").exists()
+    assert not (selected_dir / "action_group_metrics.png").exists()
+    assert all(
+        row["domain"] == "force" for row in report["single_sample"]["summary_metrics"]
+    )
